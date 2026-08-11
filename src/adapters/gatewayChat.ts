@@ -7,7 +7,7 @@ export class GatewayChatAdapter implements ChatAdapter {
   async *streamReply(input: string, context: ChatContext): AsyncIterable<ChatStreamEvent> {
     const baseUrl = this.baseUrl ?? getGatewayBaseUrl();
     const attachments = context.attachments?.map(({ previewDataUrl: _previewDataUrl, ...attachment }) => attachment);
-    const response = await fetch(`${baseUrl}/v1/chat/stream`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input, context, messages: context.messages, attachments, providerId: context.providerId, modelId: context.modelId, settings: context.settings }) });
+    const response = await fetch(`${baseUrl}/v1/chat/stream`, { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input, context, messages: context.messages, attachments, providerId: context.providerId, modelId: context.modelId, settings: context.settings }) });
     if (!response.ok || !response.body) throw new Error(`Gateway stream failed: ${response.status}`);
     const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
     while (true) {
@@ -29,3 +29,4 @@ export class GatewayChatAdapter implements ChatAdapter {
 }
 
 export const gatewayChatAdapter = new GatewayChatAdapter();
+

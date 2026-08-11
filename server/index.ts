@@ -31,8 +31,31 @@ function coReadingConfig() {
   };
 }
 
+function configuredAllowedOrigins() {
+  const configured = (process.env.OCEAN_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((origin) => origin.trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  return new Set(configured.length ? configured : [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+  ]);
+}
+
+function applyCorsHeaders(request: IncomingMessage, response: ServerResponse) {
+  const origin = request.headers.origin?.replace(/\/$/, "");
+  if (!origin || !configuredAllowedOrigins().has(origin)) return;
+  response.setHeader("Access-Control-Allow-Origin", origin);
+  response.setHeader("Access-Control-Allow-Credentials", "true");
+  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  response.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+  response.setHeader("Vary", "Origin");
+}
+
 function sendJson(response: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}) {
-  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", ...headers });
+  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
   response.end(JSON.stringify(value));
 }
 
@@ -265,297 +288,7 @@ async function streamChat(request: IncomingMessage, response: ServerResponse, pr
     if (memoryPlan.mode === "skip") {
       chatRequest.context = { ...chatRequest.context, memoryRecall: { status: "skipped", count: 0, directCount: 0, relatedCount: 0 } };
     } else try {
-      const recalled = await memory.contextForChat(chatRequest.input.trim(), memoryPlan.maxResults, memoryPlan.maxCharacters);
-      chatRequest.context = {
-        ...chatRequest.context,
-        ...(recalled.text ? { memoryContext: recalled.text } : {}),
-        memoryRecall: {
-          status: recalled.count > 0 ? "hit" : "miss",
-          count: recalled.count,
-          directCount: recalled.directCount,
-          relatedCount: recalled.relatedCount,
-        },
-      };
-    } catch {
-      chatRequest.context = { ...chatRequest.context, memoryRecall: { status: "unavailable", count: 0, directCount: 0, relatedCount: 0 } };
-      // Memory recall is assistive. Chat must remain available when the independent
-      // Memory service is temporarily slow or unavailable.
-    }
-  }
-  if (memory) memoryTools(memory, chatRequest);
-  if (fishing) fishingTools(fishing, chatRequest);
-  const { provider, modelId } = providers.resolve(chatRequest);
-  const trace = {
-    event: "ocean_chat_start",
-    at: new Date().toISOString(),
-    providerId: provider.id,
-    modelId,
-    mode: chatRequest.context?.mode,
-    physicalSessionId: chatRequest.context?.physicalSessionId,
-    memoryRecall: chatRequest.context?.memoryRecall,
-    memoryPolicy: memoryPlan,
-    attachmentCount: chatRequest.attachments?.length ?? 0,
-    imageAttachmentCount: chatRequest.attachments?.filter((attachment) => attachment.kind === "image").length ?? 0,
-    attachmentBytes: chatRequest.attachments?.reduce((sum, attachment) => sum + attachment.size, 0) ?? 0,
-    attachmentMimeTypes: [...new Set(chatRequest.attachments?.map((attachment) => attachment.mimeType) ?? [])],
-  };
-  console.info(JSON.stringify(trace));
-  response.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*" });
-  const write = (event: unknown) => response.write(`${JSON.stringify(event)}\n`);
-  try {
-    for await (const event of providers.adapter(provider).stream(chatRequest, modelId)) {
-      if (event.type === "usage") {
-        const usageEvent = { ...event, memoryRecall: chatRequest.context?.memoryRecall };
-        console.info(JSON.stringify({
-          event: "ocean_chat_usage",
-          at: new Date().toISOString(),
-          physicalSessionId: chatRequest.context?.physicalSessionId,
-          ...usageEvent,
-          cachePercent: usageEvent.inputTokens > 0 ? Math.round((usageEvent.cachedTokens / usageEvent.inputTokens) * 100) : 0,
-        }));
-        write(usageEvent);
-      } else {
-        write(event);
-      }
-    }
-  } catch (error) {
-    const normalized = normalizeProviderError(error);
-    write({ type: "error", message: normalized.message, code: normalized.code, retryable: normalized.retryable, providerId: provider.id, modelId });
-    write({ type: "done" });
-  }
-  response.end();
-}
-
-async function runFreeTime(store: JsonStore, providers: ProviderRegistry, fishing: FishingGameConnector | null, forum: ForumAdapter | null, notifications: OceanNotificationService, input: {
-  manual?: boolean;
-  recordSkip?: boolean;
-  now?: Date;
-} = {}): Promise<StoredFreeTimeRun | null> {
-  const config = normalizeFreeTimeConfig(store.getFreeTime() ?? DEFAULT_FREE_TIME_CONFIG);
-  const lastActivity = store.getFreeTimeLastUserActivityAt();
-  if (!input.manual && !lastActivity) return null;
-  const lastRun = store.listFreeTimeRuns().find((run) => run.status === "queued" || run.status === "dispatched" || run.status === "completed");
-  const eligibility = evaluateFreeTimeEligibility(config, {
-    now: input.now,
-    manual: input.manual,
-    timeZone: process.env.OCEAN_TIME_ZONE?.trim() || "Asia/Shanghai",
-    lastUserActivityAt: lastActivity ? new Date(lastActivity) : undefined,
-    lastRunAt: lastRun ? new Date(lastRun.createdAt) : undefined,
-  });
-  if (!eligibility.eligible) {
-    if (!input.recordSkip) return null;
-    return store.saveFreeTimeRun({ status: "skipped", reason: eligibility.reason, prompt: "", connectorRefs: [], enabledActions: 0, availableGames: 0 });
-  }
-
-  const preview = buildFreeTimePrompt(config, input.now, process.env.OCEAN_TIME_ZONE?.trim() || "Asia/Shanghai");
-  const internalModelConfigured = Boolean(process.env.FREE_TIME_PROVIDER_ID?.trim());
-  const automaticModelEnabled = process.env.FREE_TIME_AUTO_DISPATCH === "enabled";
-  if (internalModelConfigured && (input.manual || automaticModelEnabled)) {
-    try {
-      const outcome = await dispatchFreeTimeWithModel({ config, preview, providers, fishing, forum });
-      console.info(JSON.stringify({ event: "ocean_free_time_usage", at: new Date().toISOString(), manual: Boolean(input.manual), action: outcome.action, usage: outcome.usage }));
-      const saved = await store.saveFreeTimeRun({ ...preview, status: "completed", reason: input.manual ? "manual_model_dispatch" : "automatic_model_dispatch", completedAt: new Date().toISOString(), ...outcome });
-      await notifications.notifyFreeTime(saved);
-      return saved;
-    } catch (error) {
-      return store.saveFreeTimeRun({ ...preview, status: "skipped", reason: `model_dispatch_failed:${error instanceof Error ? error.message.slice(0, 180) : "unknown"}` });
-    }
-  }
-  const dispatchUrl = process.env.FREE_TIME_DISPATCH_URL;
-  if (!dispatchUrl) return store.saveFreeTimeRun({ ...preview, status: "queued", reason: internalModelConfigured ? "automatic_dispatch_disabled" : "model_dispatch_unconfigured" });
-  const dispatched = await fetch(dispatchUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...preview, source: "ocean-free-time" }),
-  });
-  if (!dispatched.ok) throw new Error(`Free-time dispatch failed with ${dispatched.status}`);
-  return store.saveFreeTimeRun({ ...preview, status: "dispatched" });
-}
-
-function coReadingPath(url: URL) {
-  const path = url.pathname;
-  if (path === "/v1/reading/books") return "/api/books";
-  if (path === "/v1/reading/continue") return `/api/continue${url.search}`;
-  if (/^\/v1\/reading\/books\/[^/]+\/chunks$/.test(path)) return path.replace("/v1/reading", "/api");
-  if (/^\/v1\/reading\/books\/[^/]+\/chunks\/[^/]+$/.test(path)) return path.replace("/v1/reading", "/api");
-  if (path === "/v1/reading/annotations") return `/api/annotations${url.search}`;
-  if (path === "/v1/reading/mark-read") return "/api/mark-read";
-  if (path === "/v1/reading/submit-notes") return "/api/submit-notes";
-  if (path === "/v1/reading/import") return "/api/import";
-  return null;
-}
-
-async function proxyCoReading(request: IncomingMessage, response: ServerResponse, url: URL) {
-  const { baseUrl, authToken } = coReadingConfig();
-  if (url.pathname === "/v1/reading/health") {
-    const upstream = await fetch(`${baseUrl}/api/books`, {
-      headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
-    });
-    if (!upstream.ok) throw new Error(`Co-Reading health failed with ${upstream.status}`);
-    const books = await upstream.json() as unknown[];
-    return sendJson(response, 200, { status: "ok", provider: "co-reading-mcp", books: books.length, baseUrl });
-  }
-
-  const targetPath = coReadingPath(url);
-  if (!targetPath) return sendJson(response, 404, { error: "reading_route_not_found", path: url.pathname });
-  const hasBody = request.method !== "GET" && request.method !== "HEAD";
-  const payload = hasBody ? await body(request) : undefined;
-  const upstream = await fetch(`${baseUrl}${targetPath}`, {
-    method: request.method,
-    headers: {
-      "Content-Type": "application/json",
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-    },
-    body: payload === undefined ? undefined : JSON.stringify(payload),
-  });
-  const text = await upstream.text();
-  response.writeHead(upstream.status, { "Content-Type": upstream.headers.get("content-type") ?? "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" });
-  response.end(text);
-}
-
-export async function createOceanGateway(dataPath?: string) {
-  const store = new JsonStore(dataPath);
-  const projectWorkspaces = new ProjectWorkspaceStore(dataPath);
-  const notion = new NotionSyncService(dataPath);
-  const providers = new ProviderRegistry();
-  const memory = createMemoryAdapterFromEnv();
-  const fishing = createFishingGameConnectorFromEnv();
-  const forum = createForumAdapterFromEnv();
-  const access = new OceanAccessController();
-  await store.initialize();
-  await notion.initialize();
-  const notifications = new OceanNotificationService(store);
-  const music = new NeteaseMusicService();
-  await music.initialize();
-  const continuity = new ContinuityService(store, providers);
-  const syncProjectToNotion = async (projectId: string) => {
-    const project = store.getProject(projectId);
-    if (!project) throw new Error("project_not_found");
-    return notion.syncProject(project, await projectWorkspaces.get(projectId));
-  };
-  const autoSyncProjectToNotion = (projectId: string) => {
-    if (!notion.configured || !notion.autoSync) return;
-    void syncProjectToNotion(projectId).catch((error) => console.warn("Ocean Notion auto-sync failed", projectId, error instanceof Error ? error.message : error));
-  };
-  const server = createServer(async (request, response) => {
-    if (request.method === "OPTIONS") { response.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS" }); return response.end(); }
-    const url = new URL(request.url ?? "/", "http://localhost");
-    try {
-      if (request.method === "GET" && url.pathname === "/v1/auth/status") {
-        return sendJson(response, 200, { required: access.required, authenticated: access.isAuthenticated(request) });
-      }
-      if (request.method === "POST" && url.pathname === "/v1/auth/login") {
-        const input = await body(request);
-        const result = access.login(request, typeof input.password === "string" ? input.password : "");
-        if (!result.ok) return sendJson(response, result.status, { error: result.status === 429 ? "too_many_attempts" : "invalid_password", retryAfterSeconds: result.retryAfterSeconds });
-        return sendJson(response, 200, { authenticated: true, expiresAt: result.expiresAt }, result.cookie ? { "Set-Cookie": result.cookie } : {});
-      }
-      if (request.method === "POST" && url.pathname === "/v1/auth/logout") {
-        return sendJson(response, 200, { authenticated: false }, { "Set-Cookie": access.logoutCookie(request) });
-      }
-      if (url.pathname.startsWith("/v1/") && !access.isAuthenticated(request)) {
-        return sendJson(response, 401, { error: "authentication_required" });
-      }
-      if (request.method === "GET" && url.pathname === "/health") return sendJson(response, 200, { status: "ok", version: "0.2.0", providers: providers.listPublic().filter((provider) => provider.configured).map((provider) => provider.id) });
-      if (request.method === "GET" && url.pathname === "/v1/capabilities") {
-        const musicStatus = await music.status();
-        const configuredMeetingModels = providers.listModels().filter((model) => model.providerId !== "mock" && /(kimi[- ]k3|gpt[- ]5\.6|sonnet[- ]4\.6|opus[- ]4\.6)/i.test(`${model.name} ${model.upstreamModelId ?? model.id}`));
-        const paperNotesConfigured = providers.listPublic().some((provider) => provider.configured && provider.kind !== "mock");
-        return sendJson(response, 200, { chat: { stream: true, reasoningSummary: true, usage: true, promptCache: true, providers: true, dynamicModels: true, memoryRecall: Boolean(memory) && process.env.OCEAN_CHAT_MEMORY_RECALL !== "disabled" }, conversations: { persistent: true, restoreOnEmpty: true, multiDeviceMerge: false }, continuity: { snapshot: true, providerSummary: Boolean(process.env.OCEAN_FORGE_SUMMARY_PROVIDER), physicalSessionRotation: true, persistent: true, storageStatus: true, restoreOnEmpty: true }, memory: { candidateStaging: true, eventCandidates: true, eventCandidateTypes: ["session-forge", "project-completed", "reading-completed", "meeting-completed"], adapterConnected: Boolean(memory), buckets: Boolean(memory), search: Boolean(memory), chatRecall: Boolean(memory) && process.env.OCEAN_CHAT_MEMORY_RECALL !== "disabled", scheduledReview: false, evidenceChain: Boolean(memory), portrait: Boolean(memory), dailyImpression: Boolean(memory), paperNotes: Boolean(memory) && paperNotesConfigured, explicitHold: Boolean(memory) }, projects: { persistent: true, documents: true, files: true, meetingMinutes: true, contextInjection: true, notionMirror: notion.configured, notionAutoSync: notion.autoSync }, reading: { adapter: "co-reading-mcp", contextMode: "chunk-once-per-session", configured: Boolean(process.env.CO_READING_BASE_URL) }, meetings: { orchestrator: "client-sequential", configured: configuredMeetingModels.length >= 2, models: configuredMeetingModels.map((model) => ({ id: model.id, name: model.name })) }, connectors: { fishing: { configured: Boolean(fishing), persistentSave: Boolean(fishing) }, forum: { configured: Boolean(forum), mode: "limited-write", permissions: ["browse", "create", "reply", "like", "bookmark"], cachedRules: Boolean(forum), oneMutationPerRun: true } }, scheduler: { persistent: true, adapter: "gateway-config", modelDispatch: Boolean(process.env.FREE_TIME_DISPATCH_URL || process.env.FREE_TIME_PROVIDER_ID), automaticDispatch: process.env.FREE_TIME_AUTO_DISPATCH === "enabled", providerId: process.env.FREE_TIME_PROVIDER_ID?.trim() || null, modelId: process.env.FREE_TIME_MODEL_ID?.trim() || null }, notifications: { webPush: notifications.configured, subscriptions: store.listPushSubscriptions().length, freeTime: true, paperNotes: true, quietHours: true }, music: { provider: "netease-cloud-music", connected: musicStatus.connected, qrLogin: true, playlists: true, playbackUrl: true } });
-      }
-      if (request.method === "GET" && url.pathname === "/v1/integrations") {
-        const musicStatus = await music.status();
-        return sendJson(response, 200, integrationManifest(providers, { memory: Boolean(memory), fishing: Boolean(fishing), forum: Boolean(forum), notifications: notifications.configured, music: musicStatus.connected, notion: notion.configured }));
-      }
-      if (request.method === "GET" && url.pathname === "/v1/notion/status") return sendJson(response, 200, await notion.status(true));
-      if (request.method === "POST" && url.pathname === "/v1/notion/test") {
-        const status = await notion.status(true);
-        return sendJson(response, status.connected ? 200 : 503, status);
-      }
-      const notionProjectStatus = url.pathname.match(/^\/v1\/notion\/projects\/([^/]+)$/);
-      if (request.method === "GET" && notionProjectStatus) {
-        const projectId = decodeURIComponent(notionProjectStatus[1]);
-        if (!store.getProject(projectId)) return sendJson(response, 404, { error: "project_not_found" });
-        return sendJson(response, 200, notion.projectStatus(projectId));
-      }
-      const notionProjectSync = url.pathname.match(/^\/v1\/notion\/projects\/([^/]+)\/sync$/);
-      if (request.method === "POST" && notionProjectSync) {
-        const projectId = decodeURIComponent(notionProjectSync[1]);
-        if (!notion.configured) return sendJson(response, 503, { error: "notion_unconfigured" });
-        try { return sendJson(response, 200, await syncProjectToNotion(projectId)); }
-        catch (error) {
-          const message = error instanceof Error ? error.message : "notion_sync_failed";
-          return sendJson(response, message === "project_not_found" ? 404 : 502, { error: message });
-        }
-      }
-      if (request.method === "GET" && url.pathname === "/v1/notifications/public-key") {
-        return notifications.configured ? sendJson(response, 200, { publicKey: notifications.publicKey }) : sendJson(response, 503, { error: "web_push_unconfigured" });
-      }
-      if (request.method === "POST" && url.pathname === "/v1/notifications/subscribe") {
-        const input = await body(request);
-        const subscription = input.subscription && typeof input.subscription === "object" ? input.subscription as PushSubscription : undefined;
-        if (!subscription) return sendJson(response, 400, { error: "push_subscription_required" });
-        try {
-          const saved = await notifications.subscribe(subscription, normalizeNotificationPreferences(input.preferences), request.headers["user-agent"]);
-          return sendJson(response, 201, { subscribed: true, preferences: saved.preferences });
-        } catch (error) {
-          return sendJson(response, error instanceof Error && error.message === "web_push_unconfigured" ? 503 : 400, { error: error instanceof Error ? error.message : "push_subscription_invalid" });
-        }
-      }
-      if (request.method === "DELETE" && url.pathname === "/v1/notifications/subscribe") {
-        const input = await body(request);
-        const endpoint = typeof input.endpoint === "string" ? input.endpoint : "";
-        return endpoint ? sendJson(response, 200, await notifications.unsubscribe(endpoint)) : sendJson(response, 400, { error: "push_endpoint_required" });
-      }
-      if (request.method === "POST" && url.pathname === "/v1/notifications/test") {
-        const result = await notifications.send({ title: "Ocean 通知已连接", body: "以后陪伴者在自由时间回来时，Ocean 可以在这里告诉你。", tag: "ocean-test", url: "?room=living", room: "living" }, { kind: "test", force: true });
-        return result.sent ? sendJson(response, 200, result) : sendJson(response, 503, { error: "push_delivery_unavailable", ...result });
-      }
-      if (request.method === "GET" && url.pathname === "/v1/connectors") return sendJson(response, 200, [
-        { id: "fishing", configured: Boolean(fishing), provider: "tutusagi-ai-fishing-game", automaticPolicy: "game-state", healthPath: "/v1/games/fishing/health" },
-        { id: "forum", configured: Boolean(forum), provider: "community-v2-mcp", automaticPolicy: "limited-write", healthPath: "/v1/forum/health" },
-      ]);
-      if (request.method === "GET" && url.pathname === "/v1/forum/health") {
-        if (!forum) return sendJson(response, 503, { status: "unconfigured", provider: "community-v2-mcp", mode: "limited-write" });
-        return sendJson(response, 200, await forum.health());
-      }
-      if (request.method === "GET" && url.pathname === "/v1/games/fishing/health") {
-        if (!fishing) return sendJson(response, 503, { status: "unconfigured", provider: "tutusagi-ai-fishing-game" });
-        return sendJson(response, 200, await fishing.health());
-      }
-      if (request.method === "POST" && url.pathname === "/v1/games/fishing/play") {
-        if (!fishing) return sendJson(response, 503, { error: "fishing_unconfigured" });
-        const input = await body(request);
-        return sendJson(response, 200, { result: await fishing.play(String(input.command ?? "")) });
-      }
-      if (request.method === "GET" && url.pathname === "/v1/music/status") return sendJson(response, 200, await music.status(url.searchParams.get("refresh") === "true"));
-      if (request.method === "POST" && url.pathname === "/v1/music/login/qr") return sendJson(response, 201, await music.createQr());
-      const musicQr = url.pathname.match(/^\/v1\/music\/login\/qr\/([^/]+)$/);
-      if (request.method === "GET" && musicQr) return sendJson(response, 200, await music.checkQr(decodeURIComponent(musicQr[1])));
-      if (request.method === "DELETE" && url.pathname === "/v1/music/session") return sendJson(response, 200, await music.logout());
-      if (request.method === "GET" && url.pathname === "/v1/music/playlists") return sendJson(response, 200, await music.playlists());
-      const musicPlaylistTracks = url.pathname.match(/^\/v1\/music\/playlists\/([^/]+)\/tracks$/);
-      if (request.method === "GET" && musicPlaylistTracks) return sendJson(response, 200, await music.tracks(decodeURIComponent(musicPlaylistTracks[1])));
-      const musicPlayback = url.pathname.match(/^\/v1\/music\/tracks\/([^/]+)\/playback$/);
-      if (request.method === "GET" && musicPlayback) return sendJson(response, 200, await music.playback(decodeURIComponent(musicPlayback[1]), url.searchParams.get("level") ?? "standard"));
-      if (request.method === "GET" && url.pathname === "/v1/providers") return sendJson(response, 200, providers.listPublic());
-      if (request.method === "GET" && url.pathname === "/v1/providers/openrouter/balance") {
-        try {
-          return sendJson(response, 200, await providers.openRouterBalance());
-        } catch (error) {
-          return sendJson(response, 503, { error: "openrouter_balance_unavailable", message: error instanceof Error ? error.message : "OpenRouter balance is unavailable" });
-        }
-      }
-      if (request.method === "GET" && url.pathname === "/v1/models") return sendJson(response, 200, providers.listModels(url.searchParams.get("all") === "true"));
-      const providerTest = url.pathname.match(/^\/v1\/providers\/([^/]+)\/test$/);
-      if (request.method === "POST" && providerTest) {
-        const providerId = decodeURIComponent(providerTest[1]);
-        const provider = providers.get(providerId);
-        if (!provider) return sendJson(response, 404, { error: "provider_not_found", providerId });
-        if (provider.kind !== "mock" && !provider.apiKey) return sendJson(response, 409, { error: "provider_not_configured", providerId, message: `Set ${provider.apiKeyEnv} on Ocean Gateway` });
-        return sendJson(response, 200, await providers.test(providerId));
-      }
-      if (request.method === "POST" && url.pathname === "/v1/chat/stream") {
+      const recalled = await memory.contextForCh…5386 tokens truncated…thname === "/v1/chat/stream") {
         await store.markFreeTimeUserActivity();
         await streamChat(request, response, providers, memory, fishing);
         await store.markCompanionActivity();
@@ -853,3 +586,4 @@ async function main() {
 
 const entry = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
 if (entry === import.meta.url) void main();
+

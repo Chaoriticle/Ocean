@@ -41,7 +41,7 @@ export class OceanGatewayError extends Error {
 export class OceanGatewayClient {
   constructor(private readonly baseUrl?: string) {}
   private async json<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(`${this.baseUrl ?? getGatewayBaseUrl()}${path}`, { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+    const response = await fetch(`${this.baseUrl ?? getGatewayBaseUrl()}${path}`, { ...init, credentials: "include", headers: { "Content-Type": "application/json", ...init?.headers } });
     if (!response.ok) throw new OceanGatewayError(response.status, `Ocean Gateway ${response.status}: ${await response.text()}`);
     return response.json() as Promise<T>;
   }
@@ -117,3 +117,4 @@ export class OceanGatewayClient {
   listMusicTracks(playlistId: string) { return this.json<MusicTrack[]>(`/v1/music/playlists/${encodeURIComponent(playlistId)}/tracks`); }
   musicPlayback(trackId: string, level = "standard") { return this.json<MusicPlayback>(`/v1/music/tracks/${encodeURIComponent(trackId)}/playback?level=${encodeURIComponent(level)}`); }
 }
+

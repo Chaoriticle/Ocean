@@ -30,10 +30,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build browser app
-        run: npm run build:client
+      - name: Build application
+        run: npm run build
         env:
           VITE_OCEAN_BASE_PATH: /Ocean/
+
+      - name: Verify Gateway access
+        run: npm run server:auth-smoke
 
       - name: Publish gh-pages branch
         uses: peaceiris/actions-gh-pages@v4
@@ -42,3 +45,4 @@ jobs:
           publish_dir: ./dist
           publish_branch: gh-pages
           force_orphan: true
+

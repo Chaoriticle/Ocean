@@ -49,7 +49,8 @@ function cookieScope(request: IncomingMessage) {
 
 function sessionCookie(request: IncomingMessage, value: string, maxAge: number) {
   const scope = cookieScope(request);
-  return `${COOKIE_NAME}=${encodeURIComponent(value)}; Path=${scope.path}; Max-Age=${maxAge}; HttpOnly; SameSite=Strict${scope.secure ? "; Secure" : ""}`;
+  const sameSite = scope.secure ? "None" : "Strict";
+  return `${COOKIE_NAME}=${encodeURIComponent(value)}; Path=${scope.path}; Max-Age=${maxAge}; HttpOnly; SameSite=${sameSite}${scope.secure ? "; Secure" : ""}`;
 }
 
 export class OceanAccessController {
@@ -104,3 +105,4 @@ export class OceanAccessController {
     return sessionCookie(request, "", 0);
   }
 }
+

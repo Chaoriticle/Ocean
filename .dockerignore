@@ -1,0 +1,13 @@
+.git
+.github
+.env*
+!.env.example
+node_modules
+dist
+dist-server
+server/data
+tmp
+.tmp
+*.log
+*.tgz
+
